@@ -33,6 +33,10 @@ pub struct AppState {
     pub bus_client: sentin8::bus::client::BusClient,
     /// Shield policy engine - step 5 is the ONLY gate.
     pub policy: Arc<Engine>,
+    /// Certificate-workload map: the screening caller (Bill8:Payments)
+    /// presents a workload certificate and NO bearer, so the handlers need
+    /// this map to resolve its identity.
+    pub workload_registry: sentin8::auth::workload_registry::WorkloadMap,
 }
 
 /// Set the transaction-local RLS tenant context.
@@ -88,7 +92,7 @@ pub async fn create_rule(
     headers: HeaderMap,
     Json(req): Json<CreateRuleRequest>,
 ) -> Result<Json<Rule>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -97,8 +101,12 @@ pub async fn create_rule(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -109,7 +117,7 @@ pub async fn create_rule(
            RETURNING id, env_id, predicate, params, action, priority, enabled, created_at"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(&req.predicate)
     .bind(sqlx::types::Json(&req.params))
     .bind(&req.action)
@@ -122,7 +130,7 @@ pub async fn create_rule(
         r#"INSERT INTO risk.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:risk:rule:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "rule_id": id }))
     .execute(&mut *conn)
     .await
@@ -147,7 +155,7 @@ pub async fn list_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Rule>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -156,8 +164,12 @@ pub async fn list_rules(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -189,7 +201,7 @@ pub async fn screen(
     headers: HeaderMap,
     Json(req): Json<ScreenRequest>,
 ) -> Result<Json<Screening>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -198,8 +210,12 @@ pub async fn screen(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -221,7 +237,7 @@ pub async fn screen(
             sqlx::query(
                 "INSERT INTO risk.reviews (env_id, screening_id, status) VALUES ($1, $2, 'open')",
             )
-            .bind(a.env_id())
+            .bind(env_id)
             .bind(screening_id)
             .execute(&mut *conn)
             .await
@@ -238,7 +254,7 @@ pub async fn screen(
            RETURNING id, env_id, charge_context, outcome, matched_rule_id, created_at"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(sqlx::types::Json(&req.charge_context))
     .bind(outcome)
     .bind(matched_rule_id)
@@ -250,7 +266,7 @@ pub async fn screen(
         r#"INSERT INTO risk.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:risk:screening:created', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "screening_id": id, "outcome": outcome }))
     .execute(&mut *conn)
     .await
@@ -275,7 +291,7 @@ pub async fn list_reviews(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Review>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -284,8 +300,12 @@ pub async fn list_reviews(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -328,7 +348,7 @@ pub async fn resolve_review(
     Path(id): Path<Uuid>,
     Json(body): Json<ResolveReviewRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -337,13 +357,17 @@ pub async fn resolve_review(
     )
     .await?;
 
+    // The tenant this request is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = crate::auth::resolve_request_env(&a, &headers)?;
+
     let status = match body.decision.as_deref() {
         Some("approve") | Some("approved") => "approved",
         _ => "declined",
     };
 
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id())
+    set_tenant_context(&mut conn, env_id)
         .await
         .map_err(err_db)?;
 
@@ -388,7 +412,7 @@ pub async fn resolve_review(
         r#"INSERT INTO risk.outbox (env_id, event_type, payload)
            VALUES ($1, 'bill8:risk:review:resolved', $2)"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({
         "review_id": id,
         "status": status,

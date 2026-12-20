@@ -69,11 +69,32 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<ha
 
     let policy_engine = core.admin.policy.clone();
 
+    // Certificate-workload map (the ledger/payments precedent): the
+    // screening caller (Bill8:Payments) presents a workload certificate and
+    // NO bearer, so the handlers need this map to resolve its identity.
+    // Fail-open-with-warning at boot: the bearer path keeps serving while
+    // token-free calls fail closed until the next boot.
+    let workload_registry = match sentin8::auth::workload_registry::WorkloadMap::boot_load(
+        "bill8:risk",
+    )
+    .await
+    {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "risk: workload registry map unavailable at boot - certificate-workload calls fail-closed until next boot"
+            );
+            sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("bill8:risk")
+        }
+    };
+
     Ok(handlers::AppState {
         config: Arc::new(config),
         pool: core.pool.clone(),
         bus_client,
         policy: policy_engine,
+        workload_registry,
     })
 }
 
